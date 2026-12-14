@@ -93,9 +93,21 @@ def hide_token(text):
 
 # ---------- Frigate ----------
 
+_last_frame = (b"", 0.0)  # (jpg, first seen)
+
+
 def fetch_latest_jpg():
+    """Frigate answers 200 with an old preview or error image when the camera is down: reject both."""
+    global _last_frame
     r = requests.get(f"{FRIGATE_URL}/api/{CAMERA}/latest.jpg", timeout=10)
     r.raise_for_status()
+    if r.headers.get("X-Frigate-Offline"):
+        raise ValueError("camera offline")
+    now = time.monotonic()
+    if r.content != _last_frame[0]:
+        _last_frame = (r.content, now)
+    elif now - _last_frame[1] > 2:
+        raise ValueError("camera offline (frozen frame)")
     return r.content
 
 
@@ -253,11 +265,18 @@ class DoorWatcher:
     def run(self):
         log.info("Door watcher started, ROI=%s threshold day=%.2f night=%.2f",
                  self.roi, DOOR_THRESHOLD, DOOR_THRESHOLD_NIGHT)
+        failing = False
         while True:
             try:
                 self.tick()
+                if failing:
+                    log.info("Door check recovered")
+                failing = False
             except (requests.RequestException, ValueError) as e:
-                log.warning("Door check failed: %s", e)
+                self.streak = 0
+                if not failing:
+                    log.warning("Door check failed: %s", e)
+                failing = True
             time.sleep(DOOR_INTERVAL_S)
 
     def tick(self):
@@ -345,9 +364,12 @@ class TelegramCommands:
             try:
                 for u in self.poll(10):  # long polls >~15s get 502 on this network
                     msg = u.get("message") or {}
-                    if str(msg.get("chat", {}).get("id")) != str(TELEGRAM_CHAT_ID):
-                        continue  # only the configured chat
+                    chat_id = msg.get("chat", {}).get("id")
                     cmd = (msg.get("text") or "").split("@")[0].strip().lower()
+                    log.info("Telegram message from chat %s: %r", chat_id, cmd[:40])
+                    if str(chat_id) != str(TELEGRAM_CHAT_ID):
+                        log.warning("Ignored: chat %s is not TELEGRAM_CHAT_ID", chat_id)
+                        continue
                     if cmd == "/closed":
                         self.closed()
             except requests.RequestException as e:
